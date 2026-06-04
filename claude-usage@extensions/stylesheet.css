@@ -1,0 +1,81 @@
+.claude-usage-box {
+    spacing: 4px;
+}
+
+.claude-usage-label {
+    font-feature-settings: "tnum";
+    font-weight: bold;
+    padding-left: 2px;
+}
+
+/* Icon / panel-label colour by utilisation level */
+.claude-usage-icon.claude-ok {
+    color: #57e389;
+}
+.claude-usage-icon.claude-warn {
+    color: #ffa348;
+}
+.claude-usage-icon.claude-crit {
+    color: #ff6b6b;
+}
+
+/* ---- dropdown rows ---- */
+.claude-limit-row {
+    spacing: 4px;
+    padding: 4px 2px;
+    min-width: 240px;
+}
+
+.claude-limit-head {
+    spacing: 8px;
+}
+
+.claude-limit-title {
+    font-weight: bold;
+}
+
+.claude-limit-pct {
+    font-feature-settings: "tnum";
+}
+.claude-limit-pct.claude-ok {
+    color: #57e389;
+}
+.claude-limit-pct.claude-warn {
+    color: #ffa348;
+}
+.claude-limit-pct.claude-crit {
+    color: #ff6b6b;
+}
+
+.claude-limit-sub {
+    font-size: 0.85em;
+    color: #bbbbbb;
+}
+
+/* ---- progress bar ---- */
+.claude-bar-bg {
+    width: 240px;
+    height: 8px;
+    border-radius: 4px;
+    background-color: rgba(255, 255, 255, 0.15);
+}
+
+.claude-bar-fill {
+    height: 8px;
+    border-radius: 4px;
+    background-color: #57e389;
+}
+.claude-bar-fill.claude-bar-ok {
+    background-color: #57e389;
+}
+.claude-bar-fill.claude-bar-warn {
+    background-color: #ffa348;
+}
+.claude-bar-fill.claude-bar-crit {
+    background-color: #ff6b6b;
+}
+
+.claude-status-label {
+    font-size: 0.85em;
+    color: #bbbbbb;
+}

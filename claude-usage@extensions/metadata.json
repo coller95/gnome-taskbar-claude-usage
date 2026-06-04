@@ -1,0 +1,9 @@
+{
+  "uuid": "claude-usage@extensions",
+  "name": "Claude Usage",
+  "description": "Show your Claude subscription usage (5-hour and weekly rate-limit %) in the GNOME top bar. Reads the local Claude Code OAuth token and polls Anthropic's usage endpoint.",
+  "shell-version": ["45", "46", "47", "48"],
+  "settings-schema": "org.gnome.shell.extensions.claude-usage",
+  "version": 1,
+  "url": "https://github.com/coller95/gnome-taskbar-claude-usage"
+}
