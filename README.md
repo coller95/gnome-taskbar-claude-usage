@@ -4,7 +4,12 @@ Shows your Claude subscription rate-limit utilisation in the GNOME top bar:
 
 - **5-hour limit** — % of the rolling 5-hour window used, with reset countdown
 - **Weekly limit** — % of the 7-day window used, with reset date
-- per-model weekly rows (Opus / Sonnet) appear automatically when your plan reports them
+- per-model weekly rows (Opus / Sonnet, plus any server-defined model buckets
+  from the newer `limits[]` array, e.g. Fable) appear automatically when your
+  plan reports them
+- **Usage credits** — monthly extra-usage spend ($used / $limit) when enabled
+- **Claude Code credit** — one-time promotional credit with its expiry date,
+  when your account has one
 
 The panel button shows one number (default: the 5-hour %), colour-coded:
 green < 50 %, orange < 80 %, red ≥ 80 %.
@@ -29,6 +34,15 @@ login.
 > **Note:** this relies on an undocumented endpoint and the on-disk credential
 > format. Both could change in a future Claude Code release; if the panel shows
 > `!`, run `claude` once to re-login and check the logs.
+
+### Rate limiting
+
+Anthropic now rate-limits the usage endpoint aggressively (HTTP 429, sometimes
+delivered in-band as a 200 with an `{"error": ...}` body). The extension
+handles this by keeping the last good numbers on screen, marking the dropdown
+status `rate limited — backing off`, and doubling its poll interval (up to
+1 hour) until a request succeeds. Claude Code itself only hits this endpoint
+when you open `/usage`, so keep the refresh interval modest.
 
 ## Requirements
 
@@ -55,8 +69,8 @@ Open settings with `gnome-extensions prefs claude-usage@extensions`.
 
 | Setting            | Default     | Notes                                            |
 |--------------------|-------------|--------------------------------------------------|
-| Refresh interval   | 300 s       | 30–3600 s                                        |
-| Panel metric       | 5-hour      | 5-hour / weekly / whichever is higher            |
+| Refresh interval   | 600 s       | 30–3600 s; doubled automatically while rate-limited |
+| Panel metric       | 5-hour      | 5-hour / weekly / whichever is higher (incl. per-model buckets) |
 | Show percentage    | on          | toggles the number beside the icon               |
 
 ## Troubleshooting
@@ -70,6 +84,9 @@ journalctl -f -o cat /usr/bin/gnome-shell | grep -i claude-usage
 - **`Auth expired`** — refresh failed; run `claude` to re-login.
 - **`stale`** in the dropdown — a poll failed (network); last value is kept and
   it retries on the next tick.
+- **`rate limited — backing off`** — the endpoint returned 429; cached numbers
+  stay visible and polling slows down until it recovers. A `?` panel label
+  means it was rate-limited before the first successful fetch.
 
 ## Uninstall
 

@@ -25,6 +25,18 @@ const USAGE_URL = 'https://api.anthropic.com/api/oauth/usage';
 const TOKEN_URL = 'https://platform.claude.com/v1/oauth/token';
 const CLIENT_ID = '9d1c250a-e61b-44d9-88ed-5944d1962f5e';
 
+// OAuth requests against the Anthropic API must carry this beta header
+// (Claude Code sends it on both the usage GET and the token refresh POST).
+const OAUTH_BETA = 'oauth-2025-04-20';
+
+// Top-level fields the usage endpoint can return, mirroring Claude Code's own
+// list. A 2xx body containing none of these is an in-band error envelope
+// (the endpoint reports rate limiting that way), not usage data.
+const USAGE_FIELDS = [
+    'five_hour', 'seven_day', 'seven_day_oauth_apps', 'seven_day_opus',
+    'seven_day_sonnet', 'cinder_cove', 'extra_usage', 'limits',
+];
+
 // Visible width of the in-menu progress bars, in pixels (kept in sync with the
 // fixed width declared in stylesheet.css for .claude-bar-bg).
 const BAR_W = 240;
@@ -32,6 +44,11 @@ const BAR_W = 240;
 // Refresh slightly before the stored expiry so an in-flight request never races
 // the deadline.
 const EXPIRY_SKEW_MS = 60 * 1000;
+
+// The usage endpoint rate-limits pollers aggressively; on 429 we back off
+// exponentially (doubling the poll interval) up to this ceiling.
+const MAX_BACKOFF_SEC = 3600;
+const MAX_PENALTY = 32;
 
 function credsPath() {
     return GLib.build_filenamev([GLib.get_home_dir(), '.claude', '.credentials.json']);
@@ -43,6 +60,16 @@ class AuthError extends Error {
     constructor(code, message) {
         super(message ?? code);
         this.code = code;
+    }
+}
+
+// Server-side throttling of the usage endpoint itself: not actionable by the
+// user, handled by keeping stale data and backing off.
+class RateLimitError extends Error {
+    constructor(retryAfterSec) {
+        super('Usage endpoint is rate limited');
+        this.code = 'rate-limited';
+        this.retryAfterSec = retryAfterSec ?? 0;
     }
 }
 
@@ -83,9 +110,14 @@ function httpRequest(session, msg, cancellable) {
         session.send_and_read_async(msg, GLib.PRIORITY_DEFAULT, cancellable, (sess, res) => {
             try {
                 const bytes = sess.send_and_read_finish(res);
-                const status = msg.get_status();
+                // msg.get_status() converts the code to the Soup.Status enum,
+                // which has no 429 member — GJS then throws "429 is not a
+                // valid value for enumeration Status". The raw status-code
+                // property is a plain guint and never throws.
+                const status = msg.status_code;
+                const retryAfter = Number(msg.get_response_headers()?.get_one('Retry-After') ?? 0);
                 const body = bytes ? new TextDecoder().decode(bytes.get_data()) : '';
-                resolve({status, body});
+                resolve({status, body, retryAfter});
             } catch (e) {
                 reject(e);
             }
@@ -98,11 +130,13 @@ function httpGetJson(session, url, token, cancellable) {
     const h = msg.get_request_headers();
     h.append('Authorization', `Bearer ${token}`);
     h.append('Content-Type', 'application/json');
+    h.append('anthropic-beta', OAUTH_BETA);
     return httpRequest(session, msg, cancellable);
 }
 
 function httpPostJson(session, url, obj, cancellable) {
     const msg = Soup.Message.new('POST', url);
+    msg.get_request_headers().append('anthropic-beta', OAUTH_BETA);
     const payload = new TextEncoder().encode(JSON.stringify(obj));
     msg.set_request_body_from_bytes('application/json', GLib.Bytes.new(payload));
     return httpRequest(session, msg, cancellable);
@@ -120,13 +154,15 @@ async function refreshToken(session, creds, cancellable) {
         ? oauth.scopes
         : ['user:inference', 'user:profile']).join(' ');
 
-    const {status, body} = await httpPostJson(session, TOKEN_URL, {
+    const {status, body, retryAfter} = await httpPostJson(session, TOKEN_URL, {
         grant_type: 'refresh_token',
         refresh_token: oauth.refreshToken,
         client_id: CLIENT_ID,
         scope,
     }, cancellable);
 
+    if (status === 429)
+        throw new RateLimitError(retryAfter);
     if (status !== 200)
         throw new AuthError('refresh-failed', `Token refresh failed (HTTP ${status})`);
 
@@ -165,18 +201,44 @@ async function fetchUsage(session, cancellable) {
     if (!oauth.expiresAt || oauth.expiresAt - Date.now() < EXPIRY_SKEW_MS)
         oauth = await refreshToken(session, creds, cancellable);
 
-    let {status, body} = await httpGetJson(session, USAGE_URL, oauth.accessToken, cancellable);
+    let {status, body, retryAfter} = await httpGetJson(session, USAGE_URL, oauth.accessToken, cancellable);
     if (status === 401) {
         oauth = await refreshToken(session, creds, cancellable);
-        ({status, body} = await httpGetJson(session, USAGE_URL, oauth.accessToken, cancellable));
+        ({status, body, retryAfter} = await httpGetJson(session, USAGE_URL, oauth.accessToken, cancellable));
     }
+    if (status === 429)
+        throw new RateLimitError(retryAfter);
     if (status !== 200)
         throw new Error(`Usage endpoint returned HTTP ${status}`);
 
-    return JSON.parse(body);
+    const data = JSON.parse(body);
+    if (typeof data !== 'object' || data === null)
+        throw new Error('Usage endpoint returned a non-object body');
+    if (!USAGE_FIELDS.some(k => k in data)) {
+        // Fieldless body: the endpoint's in-band error envelope.
+        if (data.error?.type === 'rate_limit_error')
+            throw new RateLimitError(retryAfter);
+        throw new Error('Usage endpoint returned no usage fields');
+    }
+    return data;
 }
 
 // ---- formatting helpers -------------------------------------------------
+
+// Per-model weekly windows from the newer limits[] array, e.g.
+// {kind: "weekly_scoped", scope: {model: {display_name: "Fable"}},
+//  percent: 12, resets_at: <unix seconds>}.
+function modelScopedLimits(data) {
+    if (!Array.isArray(data.limits))
+        return [];
+    return data.limits
+        .filter(l => l?.kind === 'weekly_scoped' && l.scope?.model?.display_name)
+        .map(l => ({
+            name: l.scope.model.display_name,
+            utilization: l.percent ?? null,
+            resets_at: l.resets_at ?? null,
+        }));
+}
 
 function utilLevel(pct) {
     if (pct >= 80)
@@ -186,14 +248,28 @@ function utilLevel(pct) {
     return 'ok';
 }
 
-function fmtReset(iso) {
-    if (!iso)
-        return '';
-    const t = Date.parse(iso);
-    if (Number.isNaN(t))
+// Reset timestamps arrive as ISO strings (five_hour/seven_day buckets) or as
+// unix seconds (limits[] entries); accept both.
+function parseReset(reset) {
+    if (typeof reset === 'number' && Number.isFinite(reset))
+        return reset < 1e12 ? reset * 1000 : reset;
+    if (typeof reset === 'string') {
+        const t = Date.parse(reset);
+        return Number.isNaN(t) ? null : t;
+    }
+    return null;
+}
+
+function fmtReset(reset) {
+    const t = parseReset(reset);
+    if (t === null)
         return '';
     const diff = t - Date.now();
-    const when = GLib.DateTime.new_from_unix_local(Math.floor(t / 1000)).format('%a %H:%M');
+    // new_from_unix_local returns null (no throw) for out-of-range timestamps.
+    const dt = GLib.DateTime.new_from_unix_local(Math.floor(t / 1000));
+    if (!dt)
+        return '';
+    const when = dt.format('%a %H:%M');
     if (diff <= 0)
         return `resets now (${when})`;
     const mins = Math.floor(diff / 60000);
@@ -207,6 +283,11 @@ function fmtReset(iso) {
     else
         rel = `${m}m`;
     return `resets in ${rel} (${when})`;
+}
+
+function fmtMoney(cents, currency) {
+    const amount = (cents / 100).toFixed(2);
+    return currency && currency !== 'USD' ? `${amount} ${currency}` : `$${amount}`;
 }
 
 // ---- UI ----------------------------------------------------------------
@@ -228,6 +309,8 @@ class ClaudeIndicator extends PanelMenu.Button {
         this._busy = false;
         this._timerId = 0;
         this._destroyed = false;
+        this._penalty = 1;
+        this._retryAfterSec = 0;
 
         const box = new St.BoxLayout({style_class: 'panel-status-menu-box claude-usage-box'});
         this._icon = new St.Icon({
@@ -247,12 +330,12 @@ class ClaudeIndicator extends PanelMenu.Button {
 
         this._settingsChangedId = this._settings.connect('changed', (_s, key) => {
             if (key === 'refresh-interval')
-                this._restartTimer();
+                this._scheduleNext();
             else
                 this._render();
         });
 
-        this._startTimer();
+        this._refresh();
     }
 
     _buildMenu() {
@@ -262,11 +345,11 @@ class ClaudeIndicator extends PanelMenu.Button {
         this._sevenDay = this._makeLimitRow(_('Weekly limit'));
         this.menu.addMenuItem(this._sevenDay.item);
 
-        // Optional per-model weekly rows; hidden until the API reports them.
-        this._opus = this._makeLimitRow(_('Weekly — Opus'));
-        this.menu.addMenuItem(this._opus.item);
-        this._sonnet = this._makeLimitRow(_('Weekly — Sonnet'));
-        this.menu.addMenuItem(this._sonnet.item);
+        // Optional buckets (per-model weekly windows, credits) come and go with
+        // the plan and the API response; their rows are created on demand and
+        // inserted between the weekly row and this separator.
+        this._dynRows = [];
+        this._dynKeys = '';
 
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
@@ -307,24 +390,23 @@ class ClaudeIndicator extends PanelMenu.Button {
         return {item, title, pct, barFill, sub};
     }
 
-    _startTimer() {
-        this._refresh();
-        const interval = this._settings.get_int('refresh-interval');
-        this._timerId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, interval, () => {
-            this._refresh();
-            return GLib.SOURCE_CONTINUE;
-        });
-    }
-
-    _restartTimer() {
+    // Single-shot timer chain instead of a fixed repeating interval, so the
+    // delay can stretch while the endpoint is rate limiting us.
+    _scheduleNext() {
+        if (this._destroyed)
+            return;
         if (this._timerId) {
             GLib.source_remove(this._timerId);
             this._timerId = 0;
         }
         const interval = this._settings.get_int('refresh-interval');
-        this._timerId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, interval, () => {
+        let delay = Math.min(interval * this._penalty, MAX_BACKOFF_SEC);
+        if (this._retryAfterSec > delay)
+            delay = Math.min(this._retryAfterSec, MAX_BACKOFF_SEC);
+        this._timerId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, delay, () => {
+            this._timerId = 0;
             this._refresh();
-            return GLib.SOURCE_CONTINUE;
+            return GLib.SOURCE_REMOVE;
         });
     }
 
@@ -337,13 +419,22 @@ class ClaudeIndicator extends PanelMenu.Button {
             this._lastData = data;
             this._lastError = null;
             this._lastUpdate = Date.now();
+            this._penalty = 1;
+            this._retryAfterSec = 0;
         } catch (e) {
             if (e instanceof Gio.IOErrorEnum && e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
                 return; // extension is shutting down
             this._lastError = e;
+            if (e instanceof RateLimitError) {
+                this._penalty = Math.min(this._penalty * 2, MAX_PENALTY);
+                this._retryAfterSec = e.retryAfterSec;
+            }
             console.error(`[claude-usage] refresh failed: ${e.message}`);
         } finally {
             this._busy = false;
+            // Re-arm the timer before rendering: a rendering exception must
+            // not kill the poll chain (the timer is single-shot).
+            this._scheduleNext();
             this._render();
         }
     }
@@ -354,11 +445,82 @@ class ClaudeIndicator extends PanelMenu.Button {
         const week = data.seven_day?.utilization;
         if (order === 'seven_day' && week != null)
             return week;
-        if (order === 'max')
-            return Math.max(five ?? 0, week ?? 0);
+        if (order === 'max') {
+            const vals = [five, week,
+                data.seven_day_opus?.utilization,
+                data.seven_day_sonnet?.utilization,
+                ...modelScopedLimits(data).map(m => m.utilization),
+            ].filter(v => v != null);
+            return vals.length ? Math.max(...vals) : null;
+        }
         if (five != null)
             return five;
         return week ?? null;
+    }
+
+    // Rows beyond the two fixed ones, in display order. Each descriptor is
+    // {key, title, metric: {utilization, resets_at}, sub?} where `sub`
+    // overrides the default reset-countdown subtitle.
+    _dynDescriptors(data) {
+        const rows = [];
+        if (data.seven_day_opus != null) {
+            rows.push({key: 'opus', title: _('Weekly — Opus'), metric: data.seven_day_opus});
+        }
+        if (data.seven_day_sonnet != null) {
+            rows.push({key: 'sonnet', title: _('Weekly — Sonnet'), metric: data.seven_day_sonnet});
+        }
+        for (const m of modelScopedLimits(data)) {
+            rows.push({
+                key: `model:${m.name}`,
+                title: `${_('Weekly')} — ${m.name}`,
+                metric: {utilization: m.utilization, resets_at: m.resets_at},
+            });
+        }
+        if (data.cinder_cove != null) {
+            const expiry = parseReset(data.cinder_cove.resets_at);
+            const dt = expiry !== null
+                ? GLib.DateTime.new_from_unix_local(Math.floor(expiry / 1000))
+                : null;
+            const when = dt ? dt.format('%b %-d') : null;
+            rows.push({
+                key: 'cinder-cove',
+                title: _('Claude Code credit'),
+                metric: data.cinder_cove,
+                sub: when ? `${_('One-time credit · expires')} ${when}` : _('One-time credit'),
+            });
+        }
+        const eu = data.extra_usage;
+        if (eu?.is_enabled) {
+            const pct = eu.utilization
+                ?? (eu.monthly_limit > 0 ? eu.used_credits / eu.monthly_limit * 100 : null);
+            rows.push({
+                key: 'extra-usage',
+                title: _('Usage credits'),
+                metric: {utilization: pct},
+                sub: eu.monthly_limit > 0
+                    ? `${fmtMoney(eu.used_credits ?? 0, eu.currency)} ${_('of')} ${fmtMoney(eu.monthly_limit, eu.currency)} ${_('this month')}`
+                    : _('Unlimited'),
+            });
+        }
+        return rows;
+    }
+
+    _syncDynRows(descriptors) {
+        const keys = descriptors.map(d => d.key).join('|');
+        if (keys !== this._dynKeys) {
+            for (const {row} of this._dynRows)
+                row.item.destroy();
+            this._dynRows = [];
+            descriptors.forEach((d, i) => {
+                const row = this._makeLimitRow(d.title);
+                this.menu.addMenuItem(row.item, 2 + i);
+                this._dynRows.push({key: d.key, row});
+            });
+            this._dynKeys = keys;
+        }
+        descriptors.forEach((d, i) => {
+            this._updateRow(this._dynRows[i].row, d.metric, d.sub);
+        });
     }
 
     _render() {
@@ -370,20 +532,22 @@ class ClaudeIndicator extends PanelMenu.Button {
         this._label.visible = showLabel;
 
         if (this._lastError && !this._lastData) {
-            this._label.text = '!';
-            this._icon.style_class = 'system-status-icon claude-usage-icon claude-crit';
-            this._fiveHour.pct.text = '—';
-            this._sevenDay.pct.text = '—';
             const code = this._lastError.code;
+            const rateLimited = code === 'rate-limited';
+            this._label.text = rateLimited ? '?' : '!';
+            this._icon.style_class = rateLimited
+                ? 'system-status-icon claude-usage-icon claude-warn'
+                : 'system-status-icon claude-usage-icon claude-crit';
             this._statusItem.label.text = code === 'no-credentials'
                 ? _('Not logged in — run `claude` once')
                 : code === 'expired' || code === 'refresh-failed'
                     ? _('Auth expired — run `claude` to re-login')
-                    : `${_('Error')}: ${this._lastError.message}`;
+                    : rateLimited
+                        ? _('Rate limited by usage endpoint — backing off')
+                        : `${_('Error')}: ${this._lastError.message}`;
             this._updateRow(this._fiveHour, null);
             this._updateRow(this._sevenDay, null);
-            this._opus.item.visible = false;
-            this._sonnet.item.visible = false;
+            this._syncDynRows([]);
             return;
         }
 
@@ -405,25 +569,22 @@ class ClaudeIndicator extends PanelMenu.Button {
 
         this._updateRow(this._fiveHour, data.five_hour);
         this._updateRow(this._sevenDay, data.seven_day);
-
-        this._opus.item.visible = data.seven_day_opus != null;
-        if (data.seven_day_opus != null)
-            this._updateRow(this._opus, data.seven_day_opus);
-        this._sonnet.item.visible = data.seven_day_sonnet != null;
-        if (data.seven_day_sonnet != null)
-            this._updateRow(this._sonnet, data.seven_day_sonnet);
+        this._syncDynRows(this._dynDescriptors(data));
 
         const when = GLib.DateTime.new_from_unix_local(Math.floor(this._lastUpdate / 1000)).format('%H:%M:%S');
         let status = `${_('Updated')} ${when}`;
-        if (this._lastError)
-            status += `  ·  ${_('stale')}`;
+        if (this._lastError) {
+            status += this._lastError.code === 'rate-limited'
+                ? `  ·  ${_('rate limited — backing off')}`
+                : `  ·  ${_('stale')}`;
+        }
         this._statusItem.label.text = status;
     }
 
-    _updateRow(row, metric) {
+    _updateRow(row, metric, subOverride) {
         if (!metric || metric.utilization == null) {
             row.pct.text = '—';
-            row.sub.text = '';
+            row.sub.text = subOverride ?? '';
             row.barFill.set_style('width: 0px;');
             row.barFill.style_class = 'claude-bar-fill';
             return;
@@ -432,7 +593,7 @@ class ClaudeIndicator extends PanelMenu.Button {
         const level = utilLevel(pct);
         row.pct.text = `${pct}%`;
         row.pct.style_class = `claude-limit-pct claude-${level}`;
-        row.sub.text = fmtReset(metric.resets_at);
+        row.sub.text = subOverride ?? fmtReset(metric.resets_at);
         const px = Math.max(0, Math.min(BAR_W, Math.round((pct / 100) * BAR_W)));
         row.barFill.set_style(`width: ${px}px;`);
         row.barFill.style_class = `claude-bar-fill claude-bar-${level}`;
